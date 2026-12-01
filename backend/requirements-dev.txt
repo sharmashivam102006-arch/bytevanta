@@ -1,0 +1,4 @@
+# Development / test-only dependencies. Never needed at runtime.
+-r requirements.txt
+pytest==9.0.1
+httpx==0.28.1

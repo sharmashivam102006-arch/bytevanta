@@ -1,0 +1,212 @@
+# BYTEVANTA — Judge0 CE infrastructure (Stage 3B)
+#
+# Self-hosted Judge0 Community Edition v1.13.1, the execution backend
+# for BYTEVANTA's future submission pipeline (Stage 3C).
+#
+# PROVENANCE — every image, tag, service and default below comes from
+# the official Judge0 CE v1.13.1 release, consulted 2026-12-01:
+#   - Compose structure: https://github.com/judge0/judge0/blob/v1.13.1/docker-compose.yml
+#   - Config values:    https://github.com/judge0/judge0/blob/v1.13.1/judge0.conf
+#   - Release notes:    https://github.com/judge0/judge0/blob/v1.13.1/CHANGELOG.md
+#     (v1.13.1, 2024-04-18 — fixes CVE-2024-28185, CVE-2024-28189,
+#      CVE-2024-29021 in <= 1.13.0; do NOT pin anything older.)
+#   - Image digests verified on Docker Hub 2026-12-01:
+#       judge0/judge0:1.13.1  sha256:6b5d6a66aa19a8e878a52ea3c6a560afc1086734d96e2885b561fd5c6018f082
+#       (amd64 only, ~3.3 GB — the compilers are baked into the image)
+#
+# BYTEVANTA DEVIATIONS from upstream (each marked below, with reasons):
+#   [D1] Images pinned to 1.13.1 / 16.2 / 7.2.4 instead of upstream's
+#        `judge0/judge0:latest`. Never run an unpinned execution image.
+#   [D2] `depends_on` with `condition: service_healthy` for db/redis.
+#        Upstream has no depends_on and relies on `sleep` in the docs.
+#   [D3] Healthchecks on db, redis and server. Upstream has none.
+#   [D4] Server port bound to loopback only (127.0.0.1:2358). Upstream
+#        publishes 2358 on all interfaces. Only the BYTEVANTA backend
+#        (same host, server-side) may call Judge0 — never the browser.
+#   [D5] Dedicated internal network (`internal: true`). Containers can
+#        talk to each other, but nothing inside can reach the internet.
+#        Telemetry and callbacks are disabled in judge0.conf, so
+#        nothing inside needs outbound access.
+#   [D6] `deploy.resources` caps on every service. Upstream sets none.
+#        Caps are enforced by Compose v2 on `docker compose up`.
+#   [D7] Upstream service name `workers` (v1.13.1) kept as-is.
+#        (Master renamed it to `worker`; the pinned release wins.)
+#
+# WHAT THIS FILE DOES NOT DO:
+# - It does not start the BYTEVANTA app. The app stack lives in the
+#   root docker-compose.yml and runs with uvicorn / `npm run dev`.
+# - It does not share anything with the app database. Judge0 has its
+#   OWN PostgreSQL (service `db`) and its OWN Redis (service `redis`)
+#   on this network, with their own volume. The app DB is untouched.
+# - It mounts NO BYTEVANTA source, secrets or app directories.
+#   The only file mounted is judge0.conf (read-only).
+#
+# BEFORE FIRST START (see docs/JUDGE0_SETUP.md for the full procedure):
+#   1. cd infrastructure/docker
+#   2. cp judge0.conf.example judge0.conf
+#   3. Replace every CHANGE_ME_* value in judge0.conf with a long
+#      random secret (32+ chars, all three different).
+#   4. docker compose -f docker-compose.judge0.yml up -d db redis
+#      sleep 10
+#      docker compose -f docker-compose.judge0.yml up -d
+#   5. curl http://127.0.0.1:2358/about
+#      (expect {"version":"1.13.1", ...} — with AUTHN_TOKEN set, add
+#       the header: -H "X-Auth-Token: <your token>")
+#
+# PREREQUISITE: Docker Engine + Docker Compose v2 on Linux.
+# Docker is NOT installed in the build VM, so this file is validated
+# by static checks only (see docs/STAGE-3B-ACCEPTANCE-REPORT.md).
+# Do NOT claim it has been run until it has been run on a Docker host.
+# Judge0 v1.13.1 is tested on Linux only (Ubuntu 22.04 per the release
+# notes, which also require the GRUB flag
+# systemd.unified_cgroup_hierarchy=0 for isolate's cgroup mode).
+
+name: bytevanta-judge0
+
+x-logging: &default-logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 100M
+
+services:
+  server:
+    image: judge0/judge0:1.13.1
+    container_name: bytevanta-judge0-server
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    ports:
+      # [D4] Loopback only: only the local backend may call Judge0.
+      - "127.0.0.1:2358:2358"
+    # isolate (Judge0's sandbox) needs privileges for Linux
+    # namespaces/cgroups — this is upstream's requirement, not a
+    # BYTEVANTA choice. See docs/JUDGE0_SETUP.md § Security: the
+    # container boundary is NOT the isolation layer; isolate is.
+    # Never publish this port publicly and never run Judge0 on a
+    # host that also holds unrelated sensitive data.
+    privileged: true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # TCP-level check: the Rails server is listening on 2358.
+      # (Ruby is guaranteed present — the image is a Rails app.)
+      test:
+        [
+          "CMD-SHELL",
+          "ruby -e \"require 'socket'; TCPSocket.new('127.0.0.1', 2358).close\"",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+    <<: *default-logging
+    restart: always
+    networks:
+      - judge0-net
+
+  workers:
+    image: judge0/judge0:1.13.1
+    container_name: bytevanta-judge0-workers
+    command: ["./scripts/workers"]
+    volumes:
+      - ./judge0.conf:/judge0.conf:ro
+    # Same privilege note as `server` above: isolate requires it.
+    privileged: true
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # No HTTP endpoint exists on a worker, so there is no healthcheck
+    # here; liveness is `restart: always` plus the server's
+    # GET /workers endpoint (see docs/JUDGE0_SETUP.md).
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+    <<: *default-logging
+    restart: always
+    networks:
+      - judge0-net
+
+  db:
+    image: postgres:16.2
+    container_name: bytevanta-judge0-db
+    env_file: judge0.conf
+    # No ports published: Judge0's database is reachable only from
+    # inside this network (server + workers). Never publish it.
+    volumes:
+      - judge0-db-data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U judge0 -d judge0"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.50"
+          memory: 512M
+    <<: *default-logging
+    restart: always
+    networks:
+      - judge0-net
+
+  redis:
+    image: redis:7.2.4
+    container_name: bytevanta-judge0-redis
+    # Upstream command, unchanged: append-only off, password required.
+    # $$ escapes the $ so Compose passes ${REDIS_PASSWORD} through to
+    # the container's shell, which expands it from judge0.conf.
+    command:
+      [
+        "bash",
+        "-c",
+        "docker-entrypoint.sh --appendonly no --requirepass \"$$REDIS_PASSWORD\"",
+      ]
+    env_file: judge0.conf
+    # No ports published and no volume: the queue is ephemeral —
+    # in-flight submissions are lost if Redis restarts. That is
+    # acceptable for BYTEVANTA (Stage 3C re-submits / reports an
+    # error); it is documented in docs/JUDGE0_SETUP.md.
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "redis-cli -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M
+    <<: *default-logging
+    restart: always
+    networks:
+      - judge0-net
+
+volumes:
+  # The ONLY persistent volume: Judge0's own PostgreSQL data
+  # (submission records + language table). Everything else is
+  # ephemeral by design.
+  judge0-db-data:
+
+networks:
+  judge0-net:
+    # [D5] Internal only: containers reach each other, never the
+    # internet. Published ports (127.0.0.1:2358) still work.
+    internal: true

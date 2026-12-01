@@ -1,0 +1,13 @@
+# BYTEVANTA backend — runtime dependencies (Stage 1).
+# Pinned to major/minor ranges that were verified in this environment.
+fastapi==0.121.0
+uvicorn[standard]==0.38.0
+pydantic==2.12.5
+pydantic-settings==2.11.0
+SQLAlchemy==2.0.44
+alembic==1.17.1
+psycopg[binary]==3.2.12
+# Stage 2: auth
+PyJWT==2.10.1
+argon2-cffi==23.1.0
+email-validator==2.2.0

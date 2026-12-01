@@ -1,0 +1,56 @@
+# BYTEVANTA — local development infrastructure (Stage 1).
+#
+# Only the services the foundation actually uses are defined here:
+# PostgreSQL and Redis, both OPTIONAL. Start them only when you need
+# a local database / queue:
+#
+#   docker compose --profile dev up -d
+#
+# Deliberately NOT included:
+# - No backend service: run FastAPI locally with uvicorn (see README).
+# - No Judge0 / code-execution service: there is no execution in
+#   Stage 1, and arbitrary user code must eventually run in an
+#   isolated execution environment, separate from the application
+#   backend. Judge0 CE arrives as its own compose file in a later
+#   stage (see docs/ARCHITECTURE.md).
+#
+# Docker was NOT available in the build environment, so this file is
+# validated by inspection only — run `docker compose config` on a
+# machine with Docker before relying on it.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: bytevanta-postgres
+    profiles: ["dev"]
+    environment:
+      POSTGRES_USER: bytevanta
+      POSTGRES_PASSWORD: bytevanta
+      POSTGRES_DB: bytevanta
+    ports:
+      - "5432:5432"
+    volumes:
+      - bytevanta-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bytevanta -d bytevanta"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: bytevanta-redis
+    profiles: ["dev"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - bytevanta-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  bytevanta-postgres-data:
+  bytevanta-redis-data:
